@@ -1,9 +1,27 @@
+// El Ministerio movió la API a energia.serviciosmin.gob.es; el dominio antiguo
+// responde 503 desde diciembre de 2026 y queda solo como reserva.
+const URLS_PRECIOS = [
+    'https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestres/',
+    'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/'
+];
+const TIMEOUT_PRECIOS_MS = 45 * 1000; // la respuesta son varios MB: margen para redes móviles
+const TTL_PRECIOS_MS = 10 * 60 * 1000;
+const MOVIMIENTO_MINIMO_KM = 0.15; // desplazamiento a partir del cual se recalculan distancias
+
 class GasolinerasApp {
     constructor() {
         this.mapa = null;
         this.marcadores = [];
-        this.cache = { stamp: 0, data: null, ttl: 5 * 60 * 1000 };
-        this.ubicacion = null;
+        this.cache = { stamp: 0, data: null };
+        this.descarga = null;       // descarga de precios en curso
+        this.errorPrecios = false;
+        this.ubicacion = null;      // centro de la búsqueda (GPS o dirección buscada)
+        this.posicionGPS = null;    // última posición real del dispositivo
+        this.usarGPS = true;        // false mientras se consulta una dirección buscada
+        this.seguirMapa = true;     // false cuando el usuario mueve el mapa
+        this.watchId = null;
+        this.errorGPS = '';
+        this.seleccionId = null;
         this.combustible = 'Precio Gasoleo A';
         this.radio = 5;
         this.direccionActual = '';
@@ -15,7 +33,6 @@ class GasolinerasApp {
             'muy-caro': '#dc2626'
         };
         this.keys = { fuel: 'fuel_pref', radio: 'radio_pref', loc: 'loc_prev' };
-        this.inicializacionTimeout = null;
         this.currentZoom = 13;
         this.estacionesActuales = []; // AÑADIDO: Para guardar las estaciones actuales
         this.marcadorUsuario = null;
@@ -28,11 +45,6 @@ class GasolinerasApp {
             this.iniciarMapa();
             this.cargarPreferencias();
             this.vincularEventos();
-            this.inicializacionTimeout = setTimeout(() => {
-                if (document.getElementById('mapaInfo').textContent.includes('Iniciando')) {
-                    this.setInfo('⚠️ Tarda más de lo normal. Prueba a buscar una ciudad manualmente.');
-                }
-            }, 10000);
             this.arranqueAutomatico();
         } catch (error) {
             console.error('Error en inicialización:', error);
@@ -53,11 +65,15 @@ class GasolinerasApp {
             this.aplicarFiltrosZoomMapa();
         });
 
+        // Si el usuario mueve el mapa, dejar de recentrarlo con cada posición GPS
+        this.mapa.on('dragstart', () => { this.seguirMapa = false; });
+
         // NUEVO: Escuchar el click en cualquier zona vacía del mapa para deseleccionar
         this.mapa.on('click', () => {
             document.querySelectorAll('.gasolinera-card').forEach(c => c.classList.remove('selected'));
             this.marcadores.forEach(m => m.selected = false);
-            this.setInfo(`⛽ ${this.estacionesActuales.length} gasolineras encontradas en ${this.radio}km`);
+            this.seleccionId = null;
+            this.mostrarResumen();
         });
     }
 
@@ -105,20 +121,18 @@ class GasolinerasApp {
     calcularMejoresEstaciones() {
         if (!this.estacionesActuales.length) return [];
         
-        // Crear puntuación combinada: 70% precio + 30% distancia
+        const precios = this.estacionesActuales.map(e => e.precio);
+        const distancias = this.estacionesActuales.map(e => e.distancia);
+        const precioMin = Math.min(...precios), precioMax = Math.max(...precios);
+        const distMin = Math.min(...distancias), distMax = Math.max(...distancias);
+
+        // Crear puntuación combinada: 70% precio + 30% distancia (menor = mejor)
         const estacionesConPuntuacion = this.estacionesActuales.map(est => {
-            // Normalizar precio (invertido: menor precio = mejor puntuación)
-            const precioMin = Math.min(...this.estacionesActuales.map(e => e.precio));
-            const precioMax = Math.max(...this.estacionesActuales.map(e => e.precio));
-            const precioPuntuacion = precioMax > precioMin ? 
+            const precioPuntuacion = precioMax > precioMin ?
                 (precioMax - est.precio) / (precioMax - precioMin) : 1;
-            
-            // Normalizar distancia (invertido: menor distancia = mejor puntuación)
-            const distMin = Math.min(...this.estacionesActuales.map(e => e.distancia));
-            const distMax = Math.max(...this.estacionesActuales.map(e => e.distancia));
-            const distPuntuacion = distMax > distMin ? 
+            const distPuntuacion = distMax > distMin ?
                 (distMax - est.distancia) / (distMax - distMin) : 1;
-            
+
             // Puntuación combinada
             const puntuacionTotal = (precioPuntuacion * 0.7) + (distPuntuacion * 0.3);
             
@@ -184,7 +198,7 @@ class GasolinerasApp {
             }
             if (radioValue) {
                 radioValue.addEventListener('click', () => {
-                    if (this.radio < 25) {
+                    if (this.radio < 60) {
                         this.radio += 1;
                         document.getElementById('radioSlider').value = this.radio;
                         document.getElementById('radioValue').textContent = `${this.radio} km`;
@@ -240,7 +254,7 @@ class GasolinerasApp {
             // Botón GPS flotante
             const ubicacionBtn = document.getElementById('ubicacionBtn');
             if (ubicacionBtn) {
-                ubicacionBtn.addEventListener('click', () => this.obtenerGPS());
+                ubicacionBtn.addEventListener('click', () => this.irAMiPosicion());
             }
 
             // Botón centrar en el mapa
@@ -248,101 +262,129 @@ class GasolinerasApp {
             if (centrarBtn) {
                 centrarBtn.addEventListener('click', () => this.centrarEnUbicacion());
             }
+
+            // Al volver a la app (el móvil congela el GPS y los temporizadores en segundo plano)
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') {
+                    this.detenerGPS();
+                    return;
+                }
+                this.iniciarGPS();
+                this.refrescarPrecios();
+            });
+            setInterval(() => {
+                if (document.visibilityState === 'visible') this.refrescarPrecios();
+            }, 60 * 1000);
         } catch (error) {
             console.error('Error vinculando eventos:', error);
         }
     }
 
     centrarEnUbicacion() {
-        if (this.ubicacion) {
-            this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
-            this.setInfo(`📍 Centrado en tu ubicación`);
-        } else {
-            this.obtenerGPS();
+        if (!this.ubicacion || (this.usarGPS && !this.posicionGPS)) {
+            this.irAMiPosicion();
+            return;
         }
+        this.seguirMapa = true;
+        this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
     }
 
     async arranqueAutomatico() {
-        this.setInfo('🔍 Iniciando…');
-        if (navigator.geolocation) {
-            try {
-                this.setInfo('📍 Obteniendo ubicación GPS...');
-                const pos = await Promise.race([
-                    new Promise((ok, err) => navigator.geolocation.getCurrentPosition(ok, err, {
-                        enableHighAccuracy: true,
-                        timeout: 5000
-                    })),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('GPS timeout')), 6000))
-                ]);
-                this.ubicacion = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-                this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
-                if (this.inicializacionTimeout) {
-                    clearTimeout(this.inicializacionTimeout);
-                }
-                await this.reverseGeocode();
-                await this.cargarGasolineras();
-                return;
-            } catch (error) {
-                console.log('GPS no disponible o timeout:', error.message);
-                this.setInfo('📍 GPS no disponible, probando última ubicación...');
-            }
-        }
-
+        // Mostrar algo enseguida (última ubicación o Madrid) sin esperar al GPS:
+        // cuando llega la primera posición, el mapa y la lista se recolocan solos.
+        let inicial = null;
         try {
-            const last = localStorage.getItem(this.keys.loc);
-            if (last) {
-                this.ubicacion = JSON.parse(last);
-                this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
-                if (this.inicializacionTimeout) {
-                    clearTimeout(this.inicializacionTimeout);
-                }
-                await this.cargarGasolineras();
-                return;
-            }
+            inicial = JSON.parse(localStorage.getItem(this.keys.loc));
         } catch (error) {
             console.log('Error al cargar última ubicación:', error);
         }
-
-        try {
+        if (inicial && Number.isFinite(inicial.lat) && Number.isFinite(inicial.lng)) {
+            this.ubicacion = { lat: inicial.lat, lng: inicial.lng };
+            this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
+        } else {
             this.ubicacion = { lat: 40.4168, lng: -3.7038 };
             this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 12);
-            if (this.inicializacionTimeout) {
-                clearTimeout(this.inicializacionTimeout);
-            }
-            this.setInfo('📍 Mostrando Madrid. Busca tu ciudad o usa el GPS');
             document.getElementById('direccionInput').placeholder = 'Busca tu ciudad aquí...';
-            await this.cargarGasolineras();
-        } catch (error) {
-            console.error('Error en fallback:', error);
-            this.setInfo('❌ Error de conexión. Verifica tu internet y recarga la página.');
         }
+        this.iniciarGPS();
+        await this.cargarGasolineras();
     }
 
-    async obtenerGPS() {
-        const fab = document.getElementById('ubicacionBtn');
-        if (!fab) return;
-        const originalText = fab.textContent;
-        fab.textContent = '⏳';
-        this.setInfo('🔍 Obteniendo GPS…');
-        try {
-            const pos = await Promise.race([
-                new Promise((ok, err) => navigator.geolocation.getCurrentPosition(ok, err, {
-                    enableHighAccuracy: true,
-                    timeout: 8000
-                })),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('GPS timeout')), 10000))
-            ]);
-            this.ubicacion = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-            this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
-            this.guardarPreferencias();
-            await this.reverseGeocode();
-            await this.cargarGasolineras();
-        } catch (error) {
-            console.error('Error GPS:', error);
-            this.setInfo('❌ GPS no disponible. Busca tu ciudad manualmente.');
-        } finally {
-            fab.textContent = originalText;
+    iniciarGPS() {
+        if (!navigator.geolocation) {
+            this.errorGPS = 'este navegador no tiene GPS';
+            this.mostrarResumen();
+            return;
         }
+        this.detenerGPS();
+        const alRecibir = pos => this.actualizarPosicion(pos);
+        // Primera posición rápida (red/wifi) y después seguimiento preciso
+        navigator.geolocation.getCurrentPosition(alRecibir, () => {}, {
+            enableHighAccuracy: false, timeout: 10000, maximumAge: 60000
+        });
+        this.watchId = navigator.geolocation.watchPosition(alRecibir, error => this.falloGPS(error), {
+            enableHighAccuracy: true, timeout: 20000, maximumAge: 5000
+        });
+    }
+
+    detenerGPS() {
+        if (this.watchId === null) return;
+        navigator.geolocation.clearWatch(this.watchId);
+        this.watchId = null;
+    }
+
+    falloGPS(error) {
+        console.warn('Error GPS:', error.code, error.message);
+        // Un corte puntual no invalida una posición reciente
+        if (error.code !== 1 && this.posicionGPS && Date.now() - this.posicionGPS.stamp < 60000) return;
+        this.errorGPS = error.code === 1
+            ? 'permite la ubicación a esta web en el navegador'
+            : 'sin señal GPS';
+        this.mostrarResumen();
+    }
+
+    actualizarPosicion(pos) {
+        const primera = !this.posicionGPS;
+        const teniaError = this.errorGPS !== '';
+        this.posicionGPS = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            precision: pos.coords.accuracy,
+            stamp: Date.now()
+        };
+        this.errorGPS = '';
+        this.actualizarMarcadorUsuario();
+        if (this.usarGPS) this.aplicarPosicionGPS(primera);
+        if (teniaError) this.mostrarResumen();
+    }
+
+    // Usa la posición GPS como centro de la búsqueda
+    aplicarPosicionGPS(forzar = false) {
+        const { lat, lng } = this.posicionGPS;
+        if (this.seguirMapa) {
+            if (forzar) this.mapa.setView([lat, lng], 16);
+            else this.mapa.panTo([lat, lng]);
+        }
+        const movido = !this.ubicacion ||
+            this.calcularDistancia(this.ubicacion.lat, this.ubicacion.lng, lat, lng) >= MOVIMIENTO_MINIMO_KM;
+        if (!forzar && !movido) return;
+        this.ubicacion = { lat, lng };
+        this.guardarPreferencias();
+        if (this.cache.data) this.procesar(this.cache.data);
+        if (forzar) this.reverseGeocode();
+    }
+
+    irAMiPosicion() {
+        this.usarGPS = true;
+        this.seguirMapa = true;
+        this.errorGPS = '';
+        if (this.posicionGPS) {
+            this.aplicarPosicionGPS(true);
+        } else {
+            this.setInfo('🔍 Obteniendo GPS…');
+        }
+        this.iniciarGPS();
+        this.refrescarPrecios();
     }
 
     async buscarDireccion() {
@@ -367,6 +409,7 @@ class GasolinerasApp {
             }
             this.ubicacion = { lat: parseFloat(js[0].lat), lng: parseFloat(js[0].lon) };
             this.direccionActual = js[0].display_name;
+            this.usarGPS = false; // no volver a la posición GPS hasta pulsar 📍
             this.mapa.setView([this.ubicacion.lat, this.ubicacion.lng], 16);
             this.guardarPreferencias();
             await this.cargarGasolineras();
@@ -378,6 +421,8 @@ class GasolinerasApp {
 
     async reverseGeocode() {
         if (!this.ubicacion) return;
+        const inputElement = document.getElementById('direccionInput');
+        const textoPrevio = inputElement ? inputElement.value : '';
         try {
             const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${this.ubicacion.lat}&lon=${this.ubicacion.lng}`;
             const r = await Promise.race([
@@ -386,49 +431,104 @@ class GasolinerasApp {
             ]);
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             const js = await r.json();
-            if (js.display_name) {
+            // No pisar lo que el usuario haya escrito o buscado mientras tanto
+            if (js.display_name && this.usarGPS && (!inputElement || inputElement.value === textoPrevio)) {
                 this.direccionActual = js.display_name;
-                const inputElement = document.getElementById('direccionInput');
                 const clearBtn = document.getElementById('clearBtn');
                 if (inputElement) inputElement.value = js.display_name;
                 if (clearBtn) clearBtn.classList.add('show');
-                this.setInfo(`📍 ${js.display_name}`);
             }
         } catch (error) {
             console.error('Error geocodificación inversa:', error);
         }
     }
 
+    preciosCaducados() {
+        return !this.cache.data || Date.now() - this.cache.stamp >= TTL_PRECIOS_MS;
+    }
+
+    refrescarPrecios() {
+        // Como mucho un intento por minuto si el servicio falla
+        if (this.preciosCaducados() && Date.now() - (this.ultimoIntento || 0) >= 60 * 1000) {
+            this.cargarGasolineras();
+        }
+    }
+
     async cargarGasolineras() {
-        this.setInfo('⛽ Cargando gasolineras…');
+        if (this.cache.data) this.procesar(this.cache.data);
+        if (!this.preciosCaducados()) return;
+
         const listadoElement = document.getElementById('listado');
-        if (listadoElement) {
-            listadoElement.innerHTML = '<div class="loading"><div class="loading-spinner"></div>Cargando gasolineras...</div>';
+        if (!this.cache.data) {
+            this.setInfo('⛽ Cargando gasolineras…');
+            if (listadoElement) {
+                listadoElement.innerHTML = '<div class="loading"><div class="loading-spinner"></div>Cargando gasolineras...</div>';
+            }
         }
 
-        try {
-            const now = Date.now();
-            if (this.cache.data && (now - this.cache.stamp) < this.cache.ttl) {
-                this.procesar(this.cache.data);
-                return;
-            }
+        // Si ya hay una descarga en marcha, ella misma pintará el resultado
+        if (!this.descarga) {
+            this.descarga = this.actualizarPrecios().finally(() => { this.descarga = null; });
+        }
+        return this.descarga;
+    }
 
-            const url = `https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/`;
-            const r = await Promise.race([
-                fetch(url),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('API timeout')), 15000))
-            ]);
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            const data = await r.json();
-            this.cache = { stamp: now, data, ttl: 5 * 60 * 1000 };
+    async actualizarPrecios() {
+        const listadoElement = document.getElementById('listado');
+        this.ultimoIntento = Date.now();
+        try {
+            const data = await this.descargarPrecios();
+            this.cache = { stamp: Date.now(), data };
+            this.errorPrecios = false;
             this.procesar(data);
         } catch (error) {
             console.error('Error cargando gasolineras:', error);
-            this.setInfo('❌ Error cargando datos. Verifica tu conexión.');
-            if (listadoElement) {
-                listadoElement.innerHTML = '<div class="loading">❌ Error cargando datos</div>';
+            this.errorPrecios = true;
+            if (this.cache.data) {
+                this.mostrarResumen(); // se conservan los últimos precios
+            } else {
+                this.setInfo('❌ No se han podido cargar los precios.');
+                if (listadoElement) {
+                    listadoElement.innerHTML = '<div class="loading">❌ El servicio de precios del Ministerio no responde.<br><br><button class="ruta-btn" id="reintentarBtn">Reintentar</button></div>';
+                    document.getElementById('reintentarBtn').addEventListener('click', () => this.cargarGasolineras());
+                }
             }
         }
+    }
+
+    async descargarPrecios() {
+        let ultimoError;
+        for (const url of URLS_PRECIOS) {
+            const control = new AbortController();
+            const limite = setTimeout(() => control.abort(), TIMEOUT_PRECIOS_MS);
+            try {
+                const r = await fetch(url, { signal: control.signal, cache: 'no-cache' });
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                const data = await r.json();
+                if (!data.ListaEESSPrecio?.length) throw new Error('Respuesta sin gasolineras');
+                return data;
+            } catch (error) {
+                console.warn('Fallo al descargar precios:', url, error.message);
+                ultimoError = error;
+            } finally {
+                clearTimeout(limite);
+            }
+        }
+        throw ultimoError;
+    }
+
+    mostrarResumen() {
+        if (!this.cache.data) {
+            if (this.errorGPS) this.setInfo(`⚠️ GPS: ${this.errorGPS}`);
+            return;
+        }
+        const partes = [`⛽ ${this.estacionesActuales.length} ${this.estacionesActuales.length === 1 ? "gasolinera" : "gasolineras"} en ${this.radio} km`];
+        // "Fecha" viene como "30/12/2026 17:05:12"
+        const fecha = /^(\d+\/\d+)\/\d+ (\d+:\d+)/.exec(this.cache.data.Fecha || '');
+        if (fecha) partes.push(`precios del ${fecha[1]} a las ${fecha[2]}`);
+        if (this.errorPrecios) partes.push('⚠️ no se han podido actualizar');
+        if (this.errorGPS && this.usarGPS) partes.push(`⚠️ GPS: ${this.errorGPS}`);
+        this.setInfo(partes.join(' · '));
     }
 
     procesar(data) {
@@ -465,7 +565,7 @@ class GasolinerasApp {
 
         this.actualizarListado(estaciones);
         this.actualizarMapa(estaciones);
-        this.setInfo(`⛽ ${estaciones.length} gasolineras encontradas en ${this.radio}km`);
+        this.mostrarResumen();
         
         // Aplicar filtros solo al mapa después de actualizar
         setTimeout(() => this.aplicarFiltrosZoomMapa(), 100);
@@ -481,12 +581,12 @@ class GasolinerasApp {
         return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
     }
 
-    obtenerClasePrecio(precio, precios) {
-        const p20 = this.percentil(precios, 20);
-        const p40 = this.percentil(precios, 40);
-        const p60 = this.percentil(precios, 60);
-        const p80 = this.percentil(precios, 80);
+    calcularUmbrales(precios) {
+        const sorted = [...precios].sort((a, b) => a - b);
+        return [20, 40, 60, 80].map(p => this.percentil(sorted, p));
+    }
 
+    obtenerClasePrecio(precio, [p20, p40, p60, p80]) {
         if (precio <= p20) return 'muy-barato';
         if (precio <= p40) return 'barato';
         if (precio <= p60) return 'medio';
@@ -494,8 +594,7 @@ class GasolinerasApp {
         return 'muy-caro';
     }
 
-    percentil(arr, p) {
-        const sorted = [...arr].sort((a, b) => a - b);
+    percentil(sorted, p) {
         const index = (p / 100) * (sorted.length - 1);
         const lower = Math.floor(index);
         const upper = Math.ceil(index);
@@ -507,9 +606,9 @@ class GasolinerasApp {
         if (!horario || horario.trim() === '') return 'No disponible';
         
         let horarioLimpio = horario
-            .replace(/L-D\s*/g, 'L-D: ')
-            .replace(/L-V\s*/g, 'L-V: ')
-            .replace(/S-D\s*/g, 'S-D: ')
+            .replace(/L-D:?\s*/g, 'L-D: ')
+            .replace(/L-V:?\s*/g, 'L-V: ')
+            .replace(/S-D:?\s*/g, 'S-D: ')
             .replace(/\s+/g, ' ')
             .trim();
 
@@ -529,15 +628,16 @@ class GasolinerasApp {
             return;
         }
 
-        const precios = estaciones.map(e => e.precio);
+        const umbrales = this.calcularUmbrales(estaciones.map(e => e.precio));
+        const scroll = listado.scrollTop;
         listado.innerHTML = estaciones.map(e => {
-            const clase = this.obtenerClasePrecio(e.precio, precios);
+            const clase = this.obtenerClasePrecio(e.precio, umbrales);
             const horarioFormateado = this.formatearHorario(e.horario);
             const logoSVG = this.obtenerLogoSVG(e.nombre);
             const nombreFormateado = this.formatearMarca(e.nombre);
             
             return `
-                <div class="gasolinera-card ${clase}" data-id="${e.id}">
+                <div class="gasolinera-card ${clase}${e.id === this.seleccionId ? ' selected' : ''}" data-id="${e.id}">
                     <div class="gasolinera-header">
                         <div class="gasolinera-brand-wrapper">
                             ${logoSVG}
@@ -555,6 +655,8 @@ class GasolinerasApp {
             `;
         }).join('');
 
+        listado.scrollTop = scroll;
+
         listado.querySelectorAll('.gasolinera-card').forEach(card => {
             card.addEventListener('click', () => {
                 const id = card.dataset.id;
@@ -567,6 +669,8 @@ class GasolinerasApp {
     }
 
     seleccionarEstacion(estacion, centrarMapa = true) {
+        this.seleccionId = estacion.id;
+        this.seguirMapa = false; // no apartar el mapa de la gasolinera elegida
         document.querySelectorAll('.gasolinera-card').forEach(c => c.classList.remove('selected'));
         const selectedCard = document.querySelector(`[data-id="${estacion.id}"]`);
         if (selectedCard) {
@@ -587,28 +691,30 @@ class GasolinerasApp {
         this.setInfo(`📍 ${nombreFormateado} - ${estacion.precio.toFixed(3)}€`);
     }
 
+    // Punto azul: solo la posición real del GPS, nunca una dirección buscada
     actualizarMarcadorUsuario() {
-        if (!this.ubicacion || !this.mapa) return;
+        if (!this.posicionGPS || !this.mapa) return;
+        const punto = [this.posicionGPS.lat, this.posicionGPS.lng];
+        const precision = Math.min(this.posicionGPS.precision || 100, 2000);
 
         if (this.marcadorUsuario) {
-            this.mapa.removeLayer(this.marcadorUsuario);
-        }
-        if (this.circuloPrecisionUsuario) {
-            this.mapa.removeLayer(this.circuloPrecisionUsuario);
+            this.marcadorUsuario.setLatLng(punto);
+            this.circuloPrecisionUsuario.setLatLng(punto).setRadius(precision);
+            return;
         }
 
-        // Círculo de precisión de 100m en azul suave
-        this.circuloPrecisionUsuario = L.circle([this.ubicacion.lat, this.ubicacion.lng], {
-            radius: 100,
+        this.circuloPrecisionUsuario = L.circle(punto, {
+            radius: precision,
             fillColor: '#1a56db',
             fillOpacity: 0.12,
             color: '#1a56db',
             weight: 1,
-            opacity: 0.35
+            opacity: 0.35,
+            interactive: false
         }).addTo(this.mapa);
 
-        // Círculo de la posición GPS (azul vibrante con borde blanco y sombra)
-        this.marcadorUsuario = L.circleMarker([this.ubicacion.lat, this.ubicacion.lng], {
+        // Azul vibrante con borde blanco
+        this.marcadorUsuario = L.circleMarker(punto, {
             radius: 8,
             fillColor: '#1a56db',
             fillOpacity: 0.95,
@@ -623,14 +729,11 @@ class GasolinerasApp {
         this.marcadores.forEach(m => this.mapa.removeLayer(m));
         this.marcadores = [];
 
-        // Dibujar marcador de usuario si su GPS está activo
-        this.actualizarMarcadorUsuario();
-
         if (!estaciones.length) return;
 
-        const precios = estaciones.map(e => e.precio);
+        const umbrales = this.calcularUmbrales(estaciones.map(e => e.precio));
         estaciones.forEach(e => {
-            const clase = this.obtenerClasePrecio(e.precio, precios);
+            const clase = this.obtenerClasePrecio(e.precio, umbrales);
             const logoSVG = this.obtenerLogoSVG(e.nombre);
             const nombreFormateado = this.formatearMarca(e.nombre);
 
@@ -660,7 +763,7 @@ class GasolinerasApp {
 
             // centrarMapa = false al pulsar sobre el marcador en el mapa
             marker.on('click', () => this.seleccionarEstacion(e, false));
-            marker.selected = false;
+            marker.selected = (e.id === this.seleccionId);
             this.marcadores.push(marker);
             marker.addTo(this.mapa);
         });
